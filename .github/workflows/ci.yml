@@ -1,0 +1,71 @@
+# Checks, on every pull request and on every push to main: check (the charts linted, rendered
+# against the Kubernetes schemas and tested; the workflows linted), commits.
+#
+# Releases, from main: each push updates the release pull request of the charts it touches
+# (release-please): the next version, from the Conventional Commits since the last one, and the
+# changelog. Merging it tags <chart>-<version> and creates the GitHub Release: Argo CD reads the
+# chart at that tag, nothing else is published.
+#
+# GITHUB_TOKEN opens the release pull request, so its checks wait for a click there ("Approve
+# workflows to run").
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+      - run: mise run check
+
+  # release-please reads the versions from the commit messages: one that is not a Conventional
+  # Commit would be left out of them. The title too: it is the message of a squash merge.
+  commits:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          COMMITS: repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/commits
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          types='build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test'
+          subjects=$(gh api "$COMMITS" --paginate \
+            --jq '.[] | select((.parents | length) < 2) | .commit.message | split("\n")[0]')
+          if bad=$(printf '%s\n%s\n' "$TITLE" "$subjects" |
+            grep -vE "^(($types)(\([^()]+\))?!?: .+|Revert \".*)$"); then
+            echo "::error::not Conventional Commits (<type>(<scope>): <subject>, types $types)"
+            echo "$bad"
+            exit 1
+          fi
+
+  release-please:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write # the tag, the GitHub Release, the release branch
+      issues: write # the pull request's labels
+      pull-requests: write
+    steps:
+      - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
